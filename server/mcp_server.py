@@ -69,7 +69,10 @@ def _tool_definitions() -> list[dict[str, Any]]:
         {
             "name": "qq_get_messages",
             "title": "Read QQ Messages",
-            "description": "Read paginated messages from any local QQ private chat or group by chat_id or name.",
+            "description": (
+                "Read paginated messages from any local QQ private chat or group by chat_id or name. "
+                "Decodes images/stickers/files into structured `images[].local_path` and `files[].local_path` fields when cached on disk."
+            ),
             "annotations": ro_annotations,
             "inputSchema": {
                 "type": "object",
@@ -181,7 +184,23 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     "chat_scope": {"type": "string", "enum": ["all", "group", "private"], "default": "all"},
                     "include_mentions_replies": {"type": "boolean", "default": False},
                     "include_left_groups": {"type": "boolean", "default": False},
-                    "limit": {"type": "integer", "minimum": 1, "maximum": 300, "default": 50},
+                    "media_only": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "If true, return only messages containing images, sticker images, files, or videos.",
+                    },
+                    "min_image_width": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "default": 0,
+                        "description": "Minimum image width in pixels (e.g. 350 to skip small emojis/icons and focus on screenshots or photos).",
+                    },
+                    "only_cached_images": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "If true, return only messages with at least one image already cached on local disk (`images[].local_path`).",
+                    },
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 500, "default": 50},
                     "offset": {"type": "integer", "minimum": 0, "default": 0},
                     "order": {"type": "string", "enum": ["desc", "asc"], "default": "desc"},
                     "scan_budget": {"type": "integer", "minimum": 500, "maximum": 500000, "default": 50000},
@@ -256,6 +275,9 @@ class QQMCPServer:
                 chat_scope=str(args.get("chat_scope", "all")),
                 include_mentions_replies=bool(args.get("include_mentions_replies", False)),
                 include_left_groups=bool(args.get("include_left_groups", False)),
+                media_only=bool(args.get("media_only", False)),
+                min_image_width=int(args.get("min_image_width", 0)),
+                only_cached_images=bool(args.get("only_cached_images", False)),
                 limit=int(args.get("limit", 50)),
                 offset=int(args.get("offset", 0)),
                 order=str(args.get("order", "desc")),
@@ -292,7 +314,7 @@ class QQMCPServer:
                     {
                         "protocolVersion": ver,
                         "capabilities": {"tools": {}},
-                        "serverInfo": {"name": "qq-readonly", "version": "0.1.0"},
+                        "serverInfo": {"name": "qq-readonly", "version": "0.2.0"},
                     }
                 )
             if method == "ping":

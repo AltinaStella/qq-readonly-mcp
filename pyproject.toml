@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "qq-readonly-mcp"
-version = "0.1.0"
+version = "0.2.0"
 description = "Zero-copy, strictly read-only Windows QQNT 9.9.x local database reader, JSON/TXT exporter, and stdio MCP server."
 readme = "README.md"
 license = { text = "MIT" }

@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
+
+_XML_TEXT_RE = re.compile(
+    r"<(?:title|summary|des|prompt)[^>]*>([^<]+)</(?:title|summary|des|prompt)>",
+    re.IGNORECASE,
+)
 
 
 def read_varint(buf: bytes, idx: int) -> tuple[int, int]:
@@ -52,21 +58,48 @@ def parse_wire(buf: bytes) -> list[tuple[int, int, Any]]:
     return out
 
 
+def _extract_forward_preview(fields: dict[int, list[tuple[int, Any]]]) -> str:
+    """Extract readable title/summary snippets from a `47901` merged-forward element."""
+    snippets: list[str] = []
+    for k in sorted(fields):
+        if k < 47900 or k > 47999:
+            continue
+        for swt, sv in fields[k]:
+            if swt != 2:
+                continue
+            raw_s = bytes(sv).decode("utf-8", errors="ignore").strip()
+            if not raw_s:
+                continue
+            xml_hits = [m.strip() for m in _XML_TEXT_RE.findall(raw_s) if m.strip()]
+            if xml_hits:
+                for h in xml_hits:
+                    if h not in snippets:
+                        snippets.append(h)
+            elif len(raw_s) <= 200 and all(c.isprintable() or c in "\r\n\t" for c in raw_s):
+                if raw_s not in snippets:
+                    snippets.append(raw_s)
+    if snippets:
+        return "[合并转发: " + " | ".join(snippets[:6]) + "]"
+    return "[合并转发]"
+
+
 def decode_40800(blob: bytes | None) -> dict[str, Any]:
-    """Decode QQNT `40800` MsgBody protobuf into text, @mentions, reply targets, and media markers."""
+    """Decode QQNT `40800` MsgBody protobuf into text, @mentions, reply targets, images, and files."""
     if not blob:
-        return {"text": "", "mentions": [], "reply": None, "content_types": []}
+        return {"text": "", "mentions": [], "reply": None, "content_types": [], "images": [], "files": []}
     raw = bytes(blob)
     try:
         top = parse_wire(raw)
     except Exception:
-        return {"text": "", "mentions": [], "reply": None, "content_types": []}
+        return {"text": "", "mentions": [], "reply": None, "content_types": [], "images": [], "files": []}
 
     parts: list[str] = []
     mentions: list[dict[str, str]] = []
     seen_mentions: set[tuple[str, str]] = set()
     reply_info: dict[str, str] | None = None
     ctypes_seen: list[int] = []
+    images: list[dict[str, Any]] = []
+    files: list[dict[str, Any]] = []
 
     for fn, wt, val in top:
         if fn != 40800 or wt != 2:
@@ -75,7 +108,7 @@ def decode_40800(blob: bytes | None) -> dict[str, Any]:
             sub = parse_wire(val)
         except Exception:
             continue
-        fields: dict[int, list[Any]] = {}
+        fields: dict[int, list[tuple[int, Any]]] = {}
         for sfn, swt, sv in sub:
             fields.setdefault(sfn, []).append((swt, sv))
 
@@ -85,11 +118,15 @@ def decode_40800(blob: bytes | None) -> dict[str, Any]:
                     return int(sv)
             return 0
 
-        def _first_str(k: int) -> str:
+        def _first_bytes(k: int) -> bytes:
             for swt, sv in fields.get(k, ()):
                 if swt == 2:
-                    return bytes(sv).decode("utf-8", errors="replace").strip()
-            return ""
+                    return bytes(sv)
+            return b""
+
+        def _first_str(k: int) -> str:
+            b = _first_bytes(k)
+            return b.decode("utf-8", errors="replace").strip() if b else ""
 
         ctype = _first_int(45002)
         if ctype > 0:
@@ -115,16 +152,81 @@ def decode_40800(blob: bytes | None) -> dict[str, Any]:
             if txt:
                 parts.append(txt)
         elif ctype == 2:
-            parts.append("[图片]")
-        elif ctype == 3:
+            md5_raw = _first_bytes(45406)
+            md5_hex = md5_raw.hex() if len(md5_raw) == 16 else ""
+            fname = _first_str(45402)
+            if not md5_hex and fname and len(fname) >= 32:
+                cand = fname.split(".", 1)[0].lower()
+                if len(cand) == 32 and all(c in "0123456789abcdef" for c in cand):
+                    md5_hex = cand
+            fsize = _first_int(45405)
+            width = _first_int(45411)
+            height = _first_int(45412)
+            exp_path = _first_str(45403)
+            thumb_hint = _first_str(45954)
+            summary_alt = _first_str(45424)
+
+            idx_img = len(images) + 1
+            images.append(
+                {
+                    "index": idx_img,
+                    "md5": md5_hex,
+                    "file_name": fname,
+                    "file_size": fsize,
+                    "width": width,
+                    "height": height,
+                    "explicit_path": exp_path,
+                    "thumb_hint": thumb_hint,
+                    "summary": summary_alt,
+                }
+            )
+            dim_tag = f" {width}x{height}" if (width and height) else ""
+            alt_tag = f" {summary_alt}" if summary_alt else ""
+            parts.append(f"[图片#{idx_img}{dim_tag}{alt_tag}]")
+        elif ctype in (3, 5):
             fnm = _first_str(45402)
-            parts.append(f"[文件:{fnm}]" if fnm else "[文件]")
+            fsize = _first_int(45405)
+            fpath = _first_str(45403)
+            fthumb = _first_str(45954)
+            md5_b = _first_bytes(45406)
+            kind_label = "视频" if ctype == 5 else "文件"
+            files.append(
+                {
+                    "kind": "video" if ctype == 5 else "file",
+                    "file_name": fnm,
+                    "file_size": fsize,
+                    "md5": md5_b.hex() if len(md5_b) == 16 else "",
+                    "explicit_path": fpath,
+                    "thumb_hint": fthumb,
+                }
+            )
+            parts.append(f"[{kind_label}:{fnm}]" if fnm else f"[{kind_label}]")
         elif ctype == 4:
-            parts.append("[语音]")
-        elif ctype == 5:
-            parts.append("[视频]")
+            ptt_txt = _first_str(45908) or _first_str(45402)
+            parts.append(f"[语音:{ptt_txt}]" if ptt_txt else "[语音]")
         elif ctype == 6:
-            parts.append("[表情]")
+            face_text = _first_str(47602)
+            md5_raw = _first_bytes(45406)
+            md5_hex = md5_raw.hex() if len(md5_raw) == 16 else ""
+            fname = _first_str(45402)
+            if md5_hex or fname:
+                idx_img = len(images) + 1
+                images.append(
+                    {
+                        "index": idx_img,
+                        "md5": md5_hex,
+                        "file_name": fname,
+                        "file_size": _first_int(45405),
+                        "width": _first_int(45411),
+                        "height": _first_int(45412),
+                        "explicit_path": _first_str(45403),
+                        "thumb_hint": _first_str(45954),
+                        "summary": face_text or "表情图",
+                    }
+                )
+                parts.append(f"[表情图#{idx_img}:{face_text or fname}]")
+            else:
+                parts.append(face_text if face_text else "[表情]")
         elif ctype == 7:
             q_uid = _first_str(40020)
             q_name = _first_str(47421)
@@ -147,7 +249,7 @@ def decode_40800(blob: bytes | None) -> dict[str, Any]:
         elif ctype == 8 or 48153 in fields:
             parts.append(_first_str(48153) or "[通话]")
         elif 47901 in fields:
-            parts.append("[合并转发]")
+            parts.append(_extract_forward_preview(fields))
         elif 45851 in fields:
             parts.append("[位置]")
         elif 80900 in fields:
@@ -162,4 +264,11 @@ def decode_40800(blob: bytes | None) -> dict[str, Any]:
     text = "".join(parts).strip()
     if not text and reply_info:
         text = "[回复]"
-    return {"text": text, "mentions": mentions, "reply": reply_info, "content_types": ctypes_seen}
+    return {
+        "text": text,
+        "mentions": mentions,
+        "reply": reply_info,
+        "content_types": ctypes_seen,
+        "images": images,
+        "files": files,
+    }

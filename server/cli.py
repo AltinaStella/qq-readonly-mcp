@@ -59,6 +59,9 @@ def main() -> int:
     p_query.add_argument("--scope", choices=("all", "group", "private"), default="all")
     p_query.add_argument("--include-mentions-replies", action="store_true")
     p_query.add_argument("--include-left-groups", action="store_true")
+    p_query.add_argument("--media-only", action="store_true", help="Filter to messages containing images/files/videos")
+    p_query.add_argument("--min-image-width", type=int, default=0, help="Require an image with width >= N pixels")
+    p_query.add_argument("--only-cached-images", action="store_true", help="Require locally cached image paths")
     p_query.add_argument("--limit", type=int, default=50)
     p_query.add_argument("--offset", type=int, default=0)
     p_query.add_argument("--order", choices=("desc", "asc"), default="desc")
@@ -98,6 +101,9 @@ def main() -> int:
             chat_scope=args.scope,
             include_mentions_replies=args.include_mentions_replies,
             include_left_groups=args.include_left_groups,
+            media_only=args.media_only,
+            min_image_width=args.min_image_width,
+            only_cached_images=args.only_cached_images,
             limit=args.limit,
             offset=args.offset,
             order=args.order,

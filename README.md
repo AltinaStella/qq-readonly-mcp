@@ -6,8 +6,9 @@ Local-first, **strictly read-only** Windows QQNT (`9.9.x`) runtime data reader, 
 
 - **No DLL injection, no debugger attachment, no DB file copy**:
   - Reads raw SQLCipher per-DB AES keys from the running `QQ.exe` process via a streaming two-pass `ReadProcessMemory` scan (8 MiB chunks, prioritizing writable heap pages with readable-region fallback so `QQ.exe` memory is not buffered in RAM) and HMAC-SHA1 verification.
-  - Protects cached keys under `~/.qq-readonly-mcp/all_keys.json` using Windows DPAPI (`CryptProtectData`, `CurrentUser` scope) to prevent accidental static file exposure, automatically migrating legacy plaintext key caches on first load.
-  - Uses a zero-copy `apsw.VFS` (`QQNTReadonlyVFS`) that skips QQNT's 1024-byte custom header and decrypts only requested 4096-byte pages plus live `*-wal` frames in memory — enabling millisecond indexed queries even on multi-gigabyte `nt_msg.db` files.
+- Protects cached keys under `~/.qq-readonly-mcp/` (`keys_<uin>.json` per account, or legacy `all_keys.json`) using Windows DPAPI (`CryptProtectData`, `CurrentUser` scope) to prevent accidental static file exposure, automatically migrating legacy plaintext key caches on first load.
+- Uses a zero-copy `apsw.VFS` (`QQNTReadonlyVFS`) with per-DB `(db_size, wal_size, wal_mtime_ns)` cache validation, skipping QQNT's 1024-byte custom header and decrypting only requested 4096-byte pages plus live `*-wal` frames in memory — enabling fast indexed queries even on multi-gigabyte `nt_msg.db` files.
+- Resolves QQNT images, stickers, and files via O(1) timestamp-month lookup across `nt_data/Pic` and `nt_data/Emoji` (`Ori -> Thumb_720 -> Thumb_0`) without directory traversal, returning structured `images[].local_path` and `files[].local_path` fields.
 - **Strictly read-only**: never writes to QQ databases, never injects into `QQ.exe`, and provides zero message-sending capabilities.
 
 ## Quick Start (`uvx`, zero clone)
@@ -39,7 +40,7 @@ Exposes read-only JSON-RPC 2.0 stdio tools (supporting both `Content-Length` and
 - `qq_get_messages` — read paginated messages for any chat or group (with `@mention` and reply target decoding)
 - `qq_get_context` — read surrounding messages before/after a `msg_id`
 - `qq_search_messages` — indexed lookup by person/UIN/group plus recent tail keyword search
-- `qq_query_messages` — multi-dimensional query (`chats × senders × time_ranges`) supporting multiple groups/DMs, former group members, left groups, and multiple dates/intervals
+- `qq_query_messages` — multi-dimensional query (`chats × senders × time_ranges`) supporting multiple groups/DMs, former group members, left groups, multiple dates/intervals, and optional media/image filters (`media_only`, `min_image_width`, `only_cached_images`)
 - `qq_get_group_members` — list members and group cards from `group_member3_fts`
 
 ## CLI & Exporter (`server/cli.py`)
@@ -86,7 +87,7 @@ See [`mcp_config.json`](mcp_config.json) for a template client entry using `uvx`
 
 Or point to a local `.venv` checkout directly (`"command": "<path-to-repo>/.venv/Scripts/python.exe"`, `"args": ["<path-to-repo>/server/mcp_server.py"]`).
 
-If `QQNT_DB_DIR` is omitted or empty, the server auto-discovers the active `<uin>/nt_qq/nt_db` directory via QQNT's `UserDataInfo.ini`.
+If `QQNT_DB_DIR` is omitted or empty, the server auto-discovers the active `<uin>/nt_qq/nt_db` directory via QQNT's `UserDataInfo.ini` (ranking by optional `QQNT_UIN`, latest WAL activity, and DB size).
 
 ## Requirements & Limitations
 

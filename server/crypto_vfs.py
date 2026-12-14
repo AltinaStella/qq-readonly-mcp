@@ -34,8 +34,8 @@ _READABLE_PROTECT = frozenset({0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80})
 if os.name == "nt":
     import ctypes.wintypes as wt
 
-    _kernel32 = ctypes.windll.kernel32
-    _crypt32 = ctypes.windll.crypt32
+    _kernel32 = ctypes.WinDLL("kernel32")
+    _crypt32 = ctypes.WinDLL("crypt32")
     _CRYPTPROTECT_UI_FORBIDDEN = 0x01
 
     class _MBI(ctypes.Structure):
@@ -202,7 +202,7 @@ def save_keys_cache(kpath: Path, data: dict[str, Any]) -> bool:
 
 
 def discover_qqnt_db_dir(explicit: str = "") -> Path | None:
-    """Locate active `<uin>/nt_qq/nt_db` directory on Windows."""
+    """Locate active `<uin>/nt_qq/nt_db` directory on Windows (prioritizing `QQNT_UIN`, recent WAL activity, and size)."""
     cand_arg = (explicit or os.environ.get("QQNT_DB_DIR", "")).strip()
     if cand_arg:
         p = Path(cand_arg).expanduser()
@@ -211,6 +211,7 @@ def discover_qqnt_db_dir(explicit: str = "") -> Path | None:
         if (p / "nt_qq" / "nt_db" / "nt_msg.db").is_file():
             return p / "nt_qq" / "nt_db"
 
+    prefer_uin = os.environ.get("QQNT_UIN", "").strip()
     roots: list[Path] = []
     ini = Path(r"C:\Users\Public\Documents\Tencent\QQ\UserDataInfo.ini")
     if ini.is_file():
@@ -225,27 +226,41 @@ def discover_qqnt_db_dir(explicit: str = "") -> Path | None:
             pass
 
     roots.append(Path.home() / "Documents" / "Tencent Files")
-    best: tuple[int, Path] | None = None
+    candidates: list[tuple[int, float, int, Path]] = []
+    seen: set[str] = set()
     for root in roots:
         if not root.is_dir():
             continue
+        possible_dirs = [root / "nt_qq" / "nt_db"]
         try:
-            children = list(root.iterdir())
+            for ch in root.iterdir():
+                if ch.is_dir():
+                    possible_dirs.append(ch / "nt_qq" / "nt_db")
         except OSError:
-            continue
-        for ch in children:
-            if not ch.is_dir():
+            pass
+        for nt_db in possible_dirs:
+            norm = os.path.normcase(os.path.abspath(str(nt_db)))
+            if norm in seen:
                 continue
-            nt_db = ch / "nt_qq" / "nt_db"
             msg_db = nt_db / "nt_msg.db"
-            if msg_db.is_file():
-                try:
-                    sz = msg_db.stat().st_size
-                except OSError:
-                    sz = 0
-                if best is None or sz > best[0]:
-                    best = (sz, nt_db)
-    return best[1] if best else None
+            if not msg_db.is_file():
+                continue
+            seen.add(norm)
+            try:
+                st = msg_db.stat()
+                sz = st.st_size
+                mtime = st.st_mtime
+                wal = nt_db / "nt_msg.db-wal"
+                if wal.is_file():
+                    mtime = max(mtime, wal.stat().st_mtime)
+            except OSError:
+                sz, mtime = 0, 0.0
+            uin_match = 1 if (prefer_uin and nt_db.parent.parent.name == prefer_uin) else 0
+            candidates.append((uin_match, mtime, sz, nt_db))
+    if not candidates:
+        return None
+    candidates.sort(reverse=True)
+    return candidates[0][3]
 
 
 def read_qqnt_page1(db_path: Path) -> bytes:
@@ -449,6 +464,18 @@ def _probe_codec_ctx_for_key(h: int, ctx_ptr: int, page1: bytes) -> bytes | None
     return None
 
 
+def resolve_keys_cache_path(db_dir: Path, state_dir: Path | None = None) -> Path:
+    """Resolve per-UIN key cache path when available, falling back to `all_keys.json`."""
+    sdir = state_dir or default_state_dir()
+    legacy_global = sdir / "all_keys.json"
+    uin_dir = db_dir.parent.parent.name if db_dir.parent.name == "nt_qq" else ""
+    if uin_dir.isdigit():
+        per_uin = sdir / f"keys_{uin_dir}.json"
+        if per_uin.is_file() or not legacy_global.is_file():
+            return per_uin
+    return legacy_global
+
+
 def extract_qqnt_keys(
     db_dir: Path,
     keys_path: Path | None = None,
@@ -457,7 +484,7 @@ def extract_qqnt_keys(
     target_dbs: tuple[str, ...] = ("nt_msg.db", "profile_info.db", "group_info.db"),
 ) -> dict[str, dict[str, str]]:
     """Verify cached raw AES keys or extract them read-only from running QQ.exe SQLCipher codec_ctx."""
-    kpath = keys_path or (default_state_dir() / "all_keys.json")
+    kpath = keys_path or resolve_keys_cache_path(db_dir)
     legacy_path = Path.home() / ".qqnt-readonly" / "all_keys.json"
     if not kpath.is_file() and legacy_path.is_file():
         try:

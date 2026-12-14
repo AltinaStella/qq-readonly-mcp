@@ -19,7 +19,9 @@ try:
         extract_qqnt_keys,
         is_keys_cache_dpapi_protected,
         register_qqnt_vfs,
+        resolve_keys_cache_path,
     )
+    from .media_resolver import clean_ntos_path, resolve_qqnt_image
     from .proto_40800 import decode_40800
     from .sender_index import SenderIndex
 except ImportError:
@@ -30,7 +32,9 @@ except ImportError:
         extract_qqnt_keys,
         is_keys_cache_dpapi_protected,
         register_qqnt_vfs,
+        resolve_keys_cache_path,
     )
+    from media_resolver import clean_ntos_path, resolve_qqnt_image  # noqa: E402
     from proto_40800 import decode_40800  # noqa: E402
     from sender_index import SenderIndex  # noqa: E402
 
@@ -220,16 +224,97 @@ class QQReadonlyStore:
     def __init__(self, data_dir: Path | None = None, db_dir: str = "") -> None:
         self.state_dir = data_dir or default_state_dir()
         self.state_dir.mkdir(parents=True, exist_ok=True)
-        self.keys_path = self.state_dir / "all_keys.json"
 
         resolved = discover_qqnt_db_dir(db_dir or os.environ.get("QQNT_DB_DIR", ""))
         if not resolved:
             raise RuntimeError("Could not locate QQNT nt_db directory")
         self.db_dir = resolved
-        self._vfs_seq = 0
+        self.keys_path = resolve_keys_cache_path(self.db_dir, self.state_dir)
 
-    def _open_dbs(self, *, force_refresh: bool = False) -> tuple[Any, Any, Any, Any, dict[str, dict[str, str]]]:
+        cand_nt_data = self.db_dir.parent / "nt_data"
+        self.nt_data_dir: Path | None = cand_nt_data if cand_nt_data.is_dir() else None
+        self._recent_pic_months: list[str] = []
+        if self.nt_data_dir and (self.nt_data_dir / "Pic").is_dir():
+            try:
+                self._recent_pic_months = sorted(
+                    [p.name for p in (self.nt_data_dir / "Pic").iterdir() if p.is_dir()],
+                    reverse=True,
+                )[:6]
+            except OSError:
+                pass
+
+        self._vfs_seq = 0
+        self._cached_bundle: tuple[Any, Any, Any, Any, dict[str, dict[str, str]]] | None = None
+        self._cached_bundle_sig: tuple[tuple[int, int, int], ...] | None = None
+        self._cached_profiles: tuple[dict[str, dict[str, str]], dict[str, dict[str, str]]] | None = None
+        self._cached_profile_sig: tuple[int, int, int] | None = None
+        self._cached_groups: dict[str, str] | None = None
+        self._cached_group_sig: tuple[int, int, int] | None = None
+        self._cached_group_cards: dict[str, dict[str, str]] = {}
+        self._cached_group_cards_sig: tuple[int, int, int] | None = None
+
+    def _file_wal_sig(self, db_name: str) -> tuple[int, int, int, int]:
+        db_p = self.db_dir / db_name
+        wal_p = self.db_dir / f"{db_name}-wal"
+        try:
+            if db_p.is_file():
+                dst = db_p.stat()
+                db_sz, db_mtime = dst.st_size, dst.st_mtime_ns
+            else:
+                db_sz, db_mtime = 0, 0
+            if wal_p.is_file():
+                wst = wal_p.stat()
+                return (db_sz, db_mtime, wst.st_size, wst.st_mtime_ns)
+            return (db_sz, db_mtime, 0, 0)
+        except OSError:
+            return (0, 0, 0, 0)
+
+    def _bundle_wal_sig(self) -> tuple[tuple[int, int, int, int], ...]:
+        return (
+            self._file_wal_sig("nt_msg.db"),
+            self._file_wal_sig("profile_info.db"),
+            self._file_wal_sig("group_info.db"),
+        )
+
+    def close(self) -> None:
+        """Close any cached VFS and SQLite connections held by this store."""
+        if self._cached_bundle is not None:
+            v_old, m_old, p_old, g_old, _ = self._cached_bundle
+            self._close_dbs_real(v_old, m_old, p_old, g_old)
+            self._cached_bundle = None
+            self._cached_bundle_sig = None
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def _open_dbs(
+        self,
+        *,
+        force_refresh: bool = False,
+        use_cache: bool = True,
+    ) -> tuple[Any, Any, Any, Any, dict[str, dict[str, str]]]:
         import apsw
+
+        sig = self._bundle_wal_sig()
+        if use_cache and not force_refresh and self._cached_bundle is not None and self._cached_bundle_sig == sig:
+            return self._cached_bundle
+
+        if use_cache and self._cached_bundle is not None:
+            v_old, m_old, p_old, g_old, _ = self._cached_bundle
+            self._close_dbs_real(v_old, m_old, p_old, g_old)
+            self._cached_bundle = None
+            self._cached_bundle_sig = None
+
+        if force_refresh:
+            self._cached_profiles = None
+            self._cached_profile_sig = None
+            self._cached_groups = None
+            self._cached_group_sig = None
+            self._cached_group_cards.clear()
+            self._cached_group_cards_sig = None
 
         keys = extract_qqnt_keys(self.db_dir, self.keys_path, force_refresh=force_refresh)
         kmap: dict[str, bytes] = {}
@@ -251,10 +336,14 @@ class QQReadonlyStore:
             if "group_info.db" in keys
             else None
         )
-        return vfs, mconn, pconn, gconn, keys
+        bundle = (vfs, mconn, pconn, gconn, keys)
+        if use_cache:
+            self._cached_bundle = bundle
+            self._cached_bundle_sig = sig
+        return bundle
 
     @staticmethod
-    def _close_dbs(vfs: Any, *conns: Any) -> None:
+    def _close_dbs_real(vfs: Any, *conns: Any) -> None:
         for c in conns:
             if c is not None:
                 try:
@@ -266,8 +355,15 @@ class QQReadonlyStore:
         except Exception:
             pass
 
-    @staticmethod
-    def _load_profile_maps(pconn: Any) -> tuple[dict[str, dict[str, str]], dict[str, dict[str, str]]]:
+    def _close_dbs(self, vfs: Any, *conns: Any) -> None:
+        if self._cached_bundle is not None and vfs is self._cached_bundle[0]:
+            return
+        self._close_dbs_real(vfs, *conns)
+
+    def _load_profile_maps(self, pconn: Any) -> tuple[dict[str, dict[str, str]], dict[str, dict[str, str]]]:
+        psig = self._file_wal_sig("profile_info.db")
+        if self._cached_profiles is not None and self._cached_profile_sig == psig:
+            return self._cached_profiles
         by_uid: dict[str, dict[str, str]] = {}
         by_uin: dict[str, dict[str, str]] = {}
         if pconn is None:
@@ -288,10 +384,14 @@ class QQReadonlyStore:
                 by_uid[uid] = rec
             if uin:
                 by_uin[uin] = rec
+        self._cached_profiles = (by_uid, by_uin)
+        self._cached_profile_sig = psig
         return by_uid, by_uin
 
-    @staticmethod
-    def _load_group_map(gconn: Any) -> dict[str, str]:
+    def _load_group_map(self, gconn: Any) -> dict[str, str]:
+        gsig = self._file_wal_sig("group_info.db")
+        if self._cached_groups is not None and self._cached_group_sig == gsig:
+            return self._cached_groups
         out: dict[str, str] = {}
         if gconn is None:
             return out
@@ -303,10 +403,18 @@ class QQReadonlyStore:
                     out[code] = name or code
         except Exception:
             pass
+        self._cached_groups = out
+        self._cached_group_sig = gsig
         return out
 
-    @staticmethod
-    def _load_group_cards(gconn: Any, group_code: str = "", uin: str = "") -> dict[str, str]:
+    def _load_group_cards(self, gconn: Any, group_code: str = "", uin: str = "") -> dict[str, str]:
+        gsig = self._file_wal_sig("group_info.db")
+        if self._cached_group_cards_sig != gsig:
+            self._cached_group_cards.clear()
+            self._cached_group_cards_sig = gsig
+        cache_key = f"g:{group_code}" if (group_code and not uin) else (f"u:{uin}" if uin else "")
+        if cache_key and cache_key in self._cached_group_cards:
+            return self._cached_group_cards[cache_key]
         out: dict[str, str] = {}
         if gconn is None:
             return out
@@ -314,9 +422,15 @@ class QQReadonlyStore:
             if group_code and not uin:
                 rows = gconn.execute(
                     'SELECT "1002", "1000", CAST("64003" AS BLOB), CAST("20002" AS BLOB) '
-                    'FROM group_member3_fts WHERE "60001"=? OR "60001"=?',
-                    (int(group_code) if group_code.isdigit() else group_code, str(group_code)),
+                    'FROM group_member3_fts WHERE "60001"=?',
+                    (int(group_code) if group_code.isdigit() else group_code,),
                 ).fetchall()
+                if not rows and group_code.isdigit():
+                    rows = gconn.execute(
+                        'SELECT "1002", "1000", CAST("64003" AS BLOB), CAST("20002" AS BLOB) '
+                        'FROM group_member3_fts WHERE "60001"=?',
+                        (str(group_code),),
+                    ).fetchall()
                 for muin, muid, card, nick in rows:
                     label = _b2s(card) or _b2s(nick)
                     suin = _b2s(muin)
@@ -328,15 +442,23 @@ class QQReadonlyStore:
             elif uin:
                 rows = gconn.execute(
                     'SELECT "60001", CAST("64003" AS BLOB), CAST("20002" AS BLOB) '
-                    'FROM group_member3_fts WHERE "1002"=? OR "1002"=?',
-                    (int(uin) if uin.isdigit() else uin, str(uin)),
+                    'FROM group_member3_fts WHERE "1002"=?',
+                    (int(uin) if uin.isdigit() else uin,),
                 ).fetchall()
+                if not rows and uin.isdigit():
+                    rows = gconn.execute(
+                        'SELECT "60001", CAST("64003" AS BLOB), CAST("20002" AS BLOB) '
+                        'FROM group_member3_fts WHERE "1002"=?',
+                        (str(uin),),
+                    ).fetchall()
                 for gcode, card, nick in rows:
                     gc = _b2s(gcode)
                     if gc:
                         out[gc] = _b2s(card) or _b2s(nick)
         except Exception:
             pass
+        if cache_key:
+            self._cached_group_cards[cache_key] = out
         return out
 
     def _infer_self_identity(self, by_uin: dict[str, dict[str, str]]) -> tuple[str, str, str]:
@@ -418,6 +540,32 @@ class QQReadonlyStore:
                 return None
 
         decoded = decode_40800(blob)
+        resolved_images: list[dict[str, Any]] = []
+        for raw_img in decoded.get("images") or []:
+            r_img = resolve_qqnt_image(
+                self.nt_data_dir,
+                raw_img,
+                ts_sec=ts_i,
+                recent_pic_months=self._recent_pic_months,
+            )
+            r_img["index"] = raw_img.get("index", len(resolved_images) + 1)
+            resolved_images.append(r_img)
+
+        resolved_files: list[dict[str, Any]] = []
+        for raw_f in decoded.get("files") or []:
+            lp = clean_ntos_path(str(raw_f.get("explicit_path") or ""), self.nt_data_dir)
+            tp = clean_ntos_path(str(raw_f.get("thumb_hint") or ""), self.nt_data_dir)
+            resolved_files.append(
+                {
+                    "kind": raw_f.get("kind", "file"),
+                    "file_name": raw_f.get("file_name", ""),
+                    "file_size": int(raw_f.get("file_size") or 0),
+                    "md5": raw_f.get("md5", ""),
+                    "local_path": Path(lp).as_posix() if (lp and Path(lp).is_file()) else "",
+                    "thumb_path": Path(tp).as_posix() if (tp and Path(tp).is_file()) else "",
+                }
+            )
+
         mentions_out: list[dict[str, str]] = []
         for m in decoded["mentions"]:
             muin, muid, mname = self._resolve_person(m.get("uid", ""), m.get("uin", ""), m.get("name", ""), by_uid, by_uin)
@@ -453,6 +601,8 @@ class QQReadonlyStore:
             "is_self": is_self,
             "text": decoded["text"],
             "mentions": mentions_out,
+            **({"images": resolved_images} if resolved_images else {}),
+            **({"files": resolved_files} if resolved_files else {}),
             "reply_sender_uin": r_uin,
             "reply_sender_uid": r_uid,
             "reply_sender_name": r_name,
@@ -628,6 +778,7 @@ class QQReadonlyStore:
                 "zero_copy": True,
                 "key_cache_encrypted": is_keys_cache_dpapi_protected(self.keys_path),
                 "databases_unlocked": sorted(keys.keys()),
+                "nt_data_dir": str(self.nt_data_dir) if self.nt_data_dir else "",
                 "c2c_sessions": int(c2c_cnt),
                 "group_sessions": int(grp_cnt),
                 "wal_active": wal_active,
@@ -1292,7 +1443,7 @@ class QQReadonlyStore:
         """Build or incrementally update the local metadata-only sidecar sender index."""
         import apsw
 
-        vfs, mconn, pconn, gconn, keys = self._open_dbs()
+        vfs, mconn, pconn, gconn, keys = self._open_dbs(use_cache=False)
         holder: list[Any] = [vfs, mconn]
         try:
             by_uid, by_uin = self._load_profile_maps(pconn)
@@ -1594,6 +1745,31 @@ class QQReadonlyStore:
         ).lower()
         return ql in hay
 
+    @staticmethod
+    def _item_matches_media(
+        item: dict[str, Any],
+        *,
+        media_only: bool = False,
+        min_image_width: int = 0,
+        only_cached_images: bool = False,
+    ) -> bool:
+        if not media_only and min_image_width <= 0 and not only_cached_images:
+            return True
+        imgs = item.get("images") or []
+        files = item.get("files") or []
+        if min_image_width > 0 or only_cached_images:
+            matched_imgs = [
+                im
+                for im in imgs
+                if int(im.get("width") or 0) >= min_image_width
+                and (not only_cached_images or bool(im.get("local_path")))
+            ]
+            if not matched_imgs:
+                return False
+            item["images"] = matched_imgs
+            return True
+        return bool(imgs or files)
+
     def query_messages(
         self,
         *,
@@ -1607,6 +1783,9 @@ class QQReadonlyStore:
         chat_scope: str = "all",
         include_mentions_replies: bool = False,
         include_left_groups: bool = False,
+        media_only: bool = False,
+        min_image_width: int = 0,
+        only_cached_images: bool = False,
         limit: int = 50,
         offset: int = 0,
         order: str = "desc",
@@ -1620,8 +1799,10 @@ class QQReadonlyStore:
         if order_l not in {"asc", "desc"}:
             raise ValueError(f"Invalid order: {order}. Expected asc or desc.")
 
-        cap = max(1, min(300, int(limit)))
+        cap = max(1, min(500, int(limit)))
         off = max(0, int(offset))
+        min_img_w = max(0, int(min_image_width))
+        need_media_filter = bool(media_only or min_img_w > 0 or only_cached_images)
         budget = max(500, min(500_000, int(scan_budget)))
         ql = (query or "").strip().lower()
         ranges = parse_time_ranges(time_ranges, period=period, start_time=start_time, end_time=end_time)
@@ -1683,7 +1864,7 @@ class QQReadonlyStore:
                 suin_filter = uins if sender_tokens else None
                 suid_filter = uids if sender_tokens else None
 
-                if not ql:
+                if not ql and not need_media_filter:
                     cands, has_more = idx.query_candidates(
                         chat_scope=scope_l,
                         group_ids=grp_filter,
@@ -1724,12 +1905,12 @@ class QQReadonlyStore:
                         "messages": items,
                     }
 
-                # Sidecar candidates + hydrated text keyword filter
+                # Sidecar candidates + hydrated keyword/media filter
                 matched: list[dict[str, Any]] = []
                 cand_off = 0
                 hydrated_total = 0
                 truncated = False
-                max_hydrate = 2000
+                max_hydrate = 5000 if need_media_filter else 2000
                 while hydrated_total < max_hydrate:
                     cands, more_cands = idx.query_candidates(
                         chat_scope=scope_l,
@@ -1762,7 +1943,12 @@ class QQReadonlyStore:
                         reverse=(order_l == "desc"),
                     )
                     for it in chunk_items:
-                        if self._item_matches_query(it, ql):
+                        if self._item_matches_query(it, ql) and self._item_matches_media(
+                            it,
+                            media_only=media_only,
+                            min_image_width=min_img_w,
+                            only_cached_images=only_cached_images,
+                        ):
                             matched.append(it)
                     if len(matched) > off + cap:
                         break
@@ -1817,7 +2003,7 @@ class QQReadonlyStore:
             scanned_rows = 0
             truncated = False
 
-            inline_hydrate = bool(include_mentions_replies or (ql and not sender_tokens))
+            inline_hydrate = bool(include_mentions_replies or ((ql or need_media_filter) and not sender_tokens))
             cols_sql = _MSG_COLS if inline_hydrate else _LIGHT_MSG_COLS
 
             def _handle_native_row(ctype: str, r: tuple[Any, ...], gcards_local: dict[str, str] | None) -> bool:
@@ -1880,6 +2066,13 @@ class QQReadonlyStore:
                     return False
                 if ql and not self._item_matches_query(item, ql):
                     return False
+                if need_media_filter and not self._item_matches_media(
+                    item,
+                    media_only=media_only,
+                    min_image_width=min_img_w,
+                    only_cached_images=only_cached_images,
+                ):
+                    return False
                 dk = f"{ctype}:{item['msg_id']}"
                 if dk in seen_msg_keys:
                     return False
@@ -1899,7 +2092,7 @@ class QQReadonlyStore:
                 else:
                     target_groups = self._list_all_group_codes(mconn, gconn, include_left=True)
 
-                single_chat_mode = len(target_groups) == 1 and scope_l == "group" and not ql
+                single_chat_mode = len(target_groups) == 1 and scope_l == "group" and not ql and not need_media_filter
                 need_matches = off + cap + 1
                 total_tg = len(target_groups)
                 for idx_g, gcode in enumerate(target_groups):
@@ -2039,7 +2232,7 @@ class QQReadonlyStore:
             pre_paginated_has_more: bool | None = None
             if not inline_hydrate and cand_msg_rows:
                 cand_msg_rows.sort(key=lambda t: (t[0], t[1]), reverse=(order_l == "desc"))
-                if not ql:
+                if not ql and not need_media_filter:
                     pre_paginated_has_more = len(cand_msg_rows) > off + cap
                     cand_slice = cand_msg_rows[off : off + cap + 15]
                 else:
@@ -2056,7 +2249,12 @@ class QQReadonlyStore:
                     self_name=self_name,
                 )
                 for it in hydrated:
-                    if not ql or self._item_matches_query(it, ql):
+                    if self._item_matches_query(it, ql) and self._item_matches_media(
+                        it,
+                        media_only=media_only,
+                        min_image_width=min_img_w,
+                        only_cached_images=only_cached_images,
+                    ):
                         collected_items.append(it)
 
             collected_items.sort(
